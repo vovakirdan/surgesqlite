@@ -1,0 +1,7 @@
+# Surge project manifest
+[package]
+name = "surgesqlite"
+version = "0.1.0"
+
+[run]
+main = "main.sg"

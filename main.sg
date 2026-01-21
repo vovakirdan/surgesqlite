@@ -1,0 +1,10 @@
+fn hello_world() -> string {
+    return "Hello, Surge!";
+}
+
+@entrypoint
+fn main() {
+    print(hello_world());
+    let offset: uint16;
+    print(offset to string);
+}

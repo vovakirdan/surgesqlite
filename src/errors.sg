@@ -1,0 +1,11 @@
+pragma module;
+
+pub enum ErrorCode: uint = {
+    None,
+    InvalidHeaderPrefix,
+    InvalidPageSize,
+    BufferEmpty,
+    InvalidPageHeader,
+    UnknownPageType,
+    UnsupportedFieldType,
+}

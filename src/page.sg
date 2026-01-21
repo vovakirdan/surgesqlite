@@ -1,0 +1,34 @@
+pragma module;
+
+@copy
+pub type DbHeader = {
+    page_size: uint32
+}
+
+pub type TableLeafCell = {
+    size: int64,
+    row_id: int64,
+    payload: byte[]
+}
+
+pub enum PageType = {
+    TableLeaf
+}
+
+pub type PageHeader = {
+    page_type: int,
+    first_freeblock: uint16,
+    cell_count: uint16,
+    cell_content_offset: uint32,
+    fragmented_bytes_count: uint8
+}
+
+pub type TableLeafPage = {
+    header: PageHeader,
+    cell_pointers: uint16[],
+    cells: TableLeafCell[]
+}
+
+pub tag TableLeaf(TableLeafPage);
+
+pub type Page = TableLeaf(TableLeafPage);

@@ -1,0 +1,204 @@
+pragma module;
+
+import stdlib/fs;
+
+pub const HEADER_SIZE: uint = 100;
+const HEADER_PREFIX = "SQLite format 3\0";
+const HEADER_PAGE_SIZE_OFFSET: uint = 16;
+
+const PAGE_MAX_SIZE: uint32 = 65536;
+
+fn is_start_with(buffer: &byte[], prefix: &string) -> bool {
+    // todo: is start with HEADER_PREFIX
+    let prefix_from_bytes = string.from_bytes(buffer);
+    return compare prefix_from_bytes {
+        Success(s) => s.starts_with(prefix);
+        err => false;
+    };
+}
+
+fn read_be_word_at(input: &byte[], offset: uint) -> uint16 {
+    // todo: u16::from_be_bytes(input[offset..offset + 2].try_into().unwrap())
+    return (input[offset to int] to uint16) << 8 | (input[(offset to int) + 1] to uint16);
+}
+
+pub fn parse_header(buffer: &byte[]) -> Erring<DbHeader, Error> {
+    if !is_start_with(buffer, HEADER_PREFIX) {
+        return Error { message = "Invalid header prefix", code = ErrorCode::InvalidHeaderPrefix };
+    }
+
+    let page_size_raw = read_be_word_at(buffer, HEADER_PAGE_SIZE_OFFSET);
+    let page_size = compare page_size_raw {
+        1 => PAGE_MAX_SIZE;
+        n if ((n & (n - 1)) == 0) && n != 0 => n to uint32;
+        _ => 0:uint32;
+    };
+    if page_size == 0:uint32 {
+        return Error { message = f"Page is not a power of two: {page_size_raw to int}", code = ErrorCode::InvalidPageSize };
+    }
+
+    return Success(DbHeader {
+        page_size = buffer[HEADER_PAGE_SIZE_OFFSET to int] to uint32
+    });
+}
+
+const PAGE_LEAF_HEADER_SIZE: uint = 8;
+const PAGE_FIRST_FREEBLOCK_OFFSET: uint = 1;
+const PAGE_CELL_COUNT_OFFSET: uint = 3;
+const PAGE_CELL_CONTENT_OFFSET: uint = 5;
+const PAGE_FRAGMENTED_BYTES_COUNT_OFFSET: uint = 7;
+
+fn parse_cell_pointers(buffer: &byte[], n: uint, ptr_offset: uint) -> uint16[] {
+    let mut cell_pointer: uint16[] = Array::<uint16>::with_len(n);
+    for i in 0..(n:int) {
+        cell_pointer.push(read_be_word_at(buffer, (2 * i) to uint) - ptr_offset to uint16);
+    }
+    return cell_pointer;
+}
+
+fn parse_page_header(buffer: &byte[]) -> Erring<PageHeader, Error> {
+    let page_type = PageType::TableLeaf;
+
+    if len(buffer) == 0:uint {
+        return Error { message = "Buffer is empty", code = ErrorCode::BufferEmpty };
+    }
+
+    let first_freeblock = read_be_word_at(buffer, PAGE_FIRST_FREEBLOCK_OFFSET);
+    let cell_count = read_be_word_at(buffer, PAGE_CELL_COUNT_OFFSET);
+    let cell_content_offset = compare read_be_word_at(buffer, PAGE_CELL_CONTENT_OFFSET) {
+        0 => 65536:uint32;
+        n => n:uint32;
+    };
+    let fragmented_bytes_count = buffer[PAGE_FRAGMENTED_BYTES_COUNT_OFFSET to int] to uint8;
+    return Success(PageHeader {
+        page_type = page_type,
+        first_freeblock = first_freeblock,
+        cell_count = cell_count,
+        cell_content_offset = cell_content_offset,
+        fragmented_bytes_count = fragmented_bytes_count
+    });
+}
+
+fn parse_table_leaf_cell(buffer: &byte[]) -> TableLeafCell {
+    let (n, size) = read_variant_at(buffer, 0);
+    let mut buffer_inner = &buffer[(n to int)..(len(buffer):int - 1)];
+
+    let (m, row_id) = read_variant_at(buffer_inner, 0);
+    let payload = &buffer_inner[(m to int)..(len(buffer_inner):int - 1)];
+    
+    let result_payload = &payload[(0 to int)..(len(payload):int - 1)];
+    return TableLeafCell {
+        size = size,
+        row_id = row_id,
+        payload = result_payload,
+    };
+}
+
+pub fn read_variant_at(buffer: &byte[], base_offset: uint) -> (uint8, int64) {
+    let mut size: uint8;
+    let mut result: int64;
+    let mut offset: uint = base_offset;
+
+    while ((size to int) < 9) {
+        let current_byte = buffer[offset to int] to int64;
+        if size == 8:uint8 {
+            result = (result << 8) | current_byte;
+        } else {
+            result = (result << 7) | (current_byte & 0b0111_1111);
+        }
+
+        offset += 1;
+        size += 1;
+
+        if current_byte & 0b1000_0000 == 0 {
+            break;
+        }
+    }
+
+    return (size, result);
+}
+
+fn parse_table_leaf_page(buffer: &byte[], ptr_offset: uint16) -> Erring<Page, Error> {
+    let was_error: bool;
+    let header: PageHeader = compare parse_page_header(buffer) {
+        Success(h) => h;
+        err => { was_error = true; default::<PageHeader>(); };
+    };
+
+    if was_error {
+        return Error { message = "Failed to parse page header", code = ErrorCode::InvalidPageHeader };
+    }
+
+    let content_buffer = &buffer[(PAGE_LEAF_HEADER_SIZE:int)..(len(buffer):int - 1)];
+    let cell_pointers = parse_cell_pointers(content_buffer, header.cell_count, ptr_offset);
+
+    let mut cells: TableLeafCell[] = Array::<TableLeafCell>::with_len(header.cell_count);
+    for i in 0..(header.cell_count:int) {
+        let cell = parse_table_leaf_cell(content_buffer);
+        cells.push(cell);
+    }
+
+    return Success(TableLeaf(TableLeafPage {
+        header = header,
+        cell_pointers = cell_pointers,
+        cells = cells,
+    }));
+}
+
+fn parse_page(buffer: &byte[], page_num: uint) -> Erring<Page, Error> {
+    let ptr_offset: uint16;
+    if page_num == 1:uint {
+        ptr_offset = HEADER_SIZE:uint16;
+    } // else ptr_offset = 0, because default::<uint16>() is 0
+
+    return compare buffer[0] {
+        PAGE_LEAF_TABLE_ID => parse_table_leaf_page(buffer, ptr_offset);
+        _ => Error { message = f"Unknown page type: {buffer[0] to int}", code = ErrorCode::UnknownPageType };
+    };
+}
+
+pub type Pager = {
+    input: File,
+    page_size: uint,
+    pages: Map<uint, Page>
+}
+
+extern<Pager> {
+    pub fn new(input: File, page_size: uint) -> Pager {
+        return Pager {
+            input = input,
+            page_size = page_size,
+            pages = Map::<uint, Page>::new(),
+        };
+    }
+
+    pub fn read_page(self: &Pager, n: uint) -> Option<&Page> {
+        if self.pages.contains(&n) {
+            let page = self.pages.get_ref(&n);
+            return page;
+        }
+
+        let page_raw = self.load_page(n);
+        let page = compare page_raw {
+            Success(p) => p;
+            err => nothing;
+        };
+        if page is nothing {
+            return nothing;
+        }
+        self.pages.insert(n, page);
+        return self.pages.get_ref(&n);
+    }
+
+    pub fn load_page(self: &Pager, n: uint) -> Erring<Page, Error> {
+        let offset: uint;
+        if !(n == 0:uint) {
+            offset = (n - 1) * self.page_size;
+        }
+
+        fs.seek(self.input, offset to int, SeekWhences::Start);
+        let mut buffer: byte[] = fs.read(self.input, self.page_size).safe();
+
+        return parse_page(buffer, n);
+    }
+}

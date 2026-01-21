@@ -1,0 +1,86 @@
+pragma module;
+
+pub tag Blob(uint);
+pub tag String(uint);
+
+type RecordFiledType = uint | Blob(uint) | String(uint);
+
+pub enum RecordFiledTypeEnum: uint = {
+    Null,
+    I8,
+    I16,
+    I24,
+    I32,
+    I48,
+    I64,
+    Float,
+    Zero,
+    One,
+}
+
+pub type RecordField = {
+    offset: uint,
+    field_type: RecordFiledType,
+}
+
+pub type RecordHeader = {
+    fields: RecordField[],
+}
+
+fn parse_record_header(buffer: &byte[]) -> Erring<RecordHeader, Error> {
+    let (variant_size, header_length) = read_variant_at(buffer, 0);
+    let mut buffer_inner = &buffer[(variant_size to int)..(header_length to int)];
+
+    let mut fields: RecordField[] = [];
+    let mut current_offset = header_length to uint;
+
+    while !(len(buffer_inner) == 0) {
+        let (discriminant_size, discriminant) = read_variant_at(buffer_inner, 0);
+        let buffer_inside = &buffer_inner[(discriminant_size to int)..(len(buffer_inner) to int)];
+        let is_blob: bool;
+        let is_string: bool;
+        let (field_type, field_size) = compare discriminant {
+            0 => (RecordFiledTypeEnum::Null, 0);
+            1 => (RecordFiledTypeEnum::I8, 1);
+            2 => (RecordFiledTypeEnum::I16, 2);
+            3 => (RecordFiledTypeEnum::I24, 3);
+            4 => (RecordFiledTypeEnum::I32, 4);
+            5 => (RecordFiledTypeEnum::I48, 6);
+            6 => (RecordFiledTypeEnum::I64, 8);
+            7 => (RecordFiledTypeEnum::Float, 8);
+            8 => (RecordFiledTypeEnum::Zero, 0);
+            9 => (RecordFiledTypeEnum::One, 0);
+            n if ((n >= 12) && ((n % 2) == 0)) => {
+                let size = ((n - 12) / 2) to uint;
+                is_blob = true;
+                (size, size to int);
+            };
+            n if ((n >= 13) && ((n % 2) == 1)) => {
+                let size = ((n - 13) / 2) to uint;
+                is_string = true;
+                (size, size to int);
+            };
+            n => return Error { message = "Invalid field type {n}", code = ErrorCode::UnsupportedFieldType };
+        };
+
+        let field_type_converted: RecordFiledType = field_type;
+
+        if is_blob {
+            field_type_converted = Blob(field_type);
+        }
+        if is_string {
+            field_type_converted = String(field_type);
+        }
+
+        fields.push(RecordField {
+            offset = current_offset,
+            field_type = field_type_converted
+        });
+
+        current_offset = current_offset + field_size to uint;
+    }
+
+    return Success(RecordHeader {
+         fields = fields 
+    });
+}
